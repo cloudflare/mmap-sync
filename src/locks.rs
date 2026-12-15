@@ -2,7 +2,7 @@
 //!
 //! # Safety
 //! This crate requires that only one writer be active at a time. It is the caller's responsibility
-//! to uphold th is guarantee.
+//! to uphold this guarantee.
 //!
 //! Note: if multiple writers are active, it is the caller's responsibility to ensure that each
 //! writer is configured with an appropriate lock strategy. For example, mixing the `LockDisabled`
@@ -46,6 +46,12 @@ pub(crate) trait WriteLockStrategySealed<'a> {
     ///
     /// On success, return a lock guard which can be used to access the underlying mmaped memory
     /// via [`Deref`]/[`DerefMut`].
+    ///
+    /// Contract: dropping the guard must not release the lock or invalidate
+    /// the mapping. `StateContainer::state` drops the guard immediately and
+    /// returns a reference tied to the container's lifetime, so a guard that
+    /// unlocked on drop would silently unlock live state. Shipped guards
+    /// uphold this by holding no lock state of their own.
     fn lock(&'a mut self) -> Result<Self::Guard, SynchronizerError>;
 }
 
@@ -139,7 +145,17 @@ impl<'a> WriteLockStrategySealed<'a> for SingleWriter {
                 self.locked = true;
                 Ok(SingleWriterGuard(&mut self.mmap))
             }
-            _ => Err(SynchronizerError::WriteLockConflict),
+            _ => {
+                // Only EWOULDBLOCK means "another writer holds it"; every
+                // other errno (EBADF, EINVAL, EINTR, ...) is a real I/O
+                // error and must not be misreported as a lock conflict.
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EWOULDBLOCK) {
+                    Err(SynchronizerError::WriteLockConflict)
+                } else {
+                    Err(SynchronizerError::FailedStateRead(err))
+                }
+            }
         }
     }
 }

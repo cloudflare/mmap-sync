@@ -20,15 +20,24 @@ use crate::state::State;
 
 /// An RAII implementation of a “scoped read lock” of a `State`
 pub(crate) struct ReadGuard<'a> {
-    state: &'a mut State,
+    // Shared access only: every `State` operation goes through atomics, and
+    // multiple processes legitimately hold references into the same shared
+    // mapping at once. Handing out `&mut State` here would alias.
+    state: &'a State,
     version: InstanceVersion,
 }
 
 impl<'a> ReadGuard<'a> {
-    /// Creates new `ReadGuard` with specified parameters
-    pub(crate) fn new(state: &'a mut State, version: InstanceVersion) -> Self {
-        state.rlock(version);
-        ReadGuard { version, state }
+    /// Registers as a reader of `version` only if it is still the current
+    /// version. Returns `None` if the writer already switched versions (the
+    /// caller must re-read the version and retry), closing the race where a
+    /// stale `version` is registered after the slot has been recycled.
+    pub(crate) fn try_new(state: &'a State, version: InstanceVersion) -> Option<Self> {
+        if state.try_rlock(version) {
+            Some(ReadGuard { version, state })
+        } else {
+            None
+        }
     }
 }
 
