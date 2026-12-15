@@ -179,6 +179,14 @@ pub fn bench_locked_reads(c: &mut Criterion) {
     });
 }
 
+// Non-unix stubs so the unconditional `criterion_group!` targets below
+// still exist on platforms without the locked benchmarks.
+#[cfg(not(unix))]
+pub fn bench_locked_writes(_c: &mut Criterion) {}
+
+#[cfg(not(unix))]
+pub fn bench_locked_reads(_c: &mut Criterion) {}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().with_profiler(PProfProfiler::new(100, pprof::criterion::Output::Protobuf));

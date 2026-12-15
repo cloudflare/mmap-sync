@@ -17,7 +17,7 @@ use wyhash::WyHash;
 
 use crate::data::DataContainer;
 use crate::guard::{ReadGuard, ReadResult};
-use crate::instance::InstanceVersion;
+use crate::instance::{InstanceVersion, DATA_CHECKSUM_BITS};
 use crate::locks::{LockDisabled, WriteLockStrategy};
 use crate::state::StateContainer;
 use crate::synchronizer::SynchronizerError::*;
@@ -76,6 +76,13 @@ pub enum SynchronizerError {
     /// Write locking is enabled and the lock is held by another writer.
     #[error("write blocked by conflicting lock")]
     WriteLockConflict,
+    /// The caller-supplied grace duration cannot be represented as a deadline.
+    #[error("invalid grace duration")]
+    InvalidGraceDuration,
+    /// The data read from the mapped file does not match the checksum
+    /// stored in the current instance version (torn/corrupt write).
+    #[error("data checksum mismatch")]
+    ChecksumMismatch,
 }
 
 impl Synchronizer {
@@ -126,6 +133,9 @@ where
         T: Serialize<AllocSerializer<N>>,
         T::Archived: for<'b> CheckBytes<DefaultValidator<'b>>,
     {
+        // NOTE: `serialize_buffer` is restored on every error path below.
+        // Taking it without restoring on `?` drops the buffer and leaves
+        // the synchronizer permanently unable to write (`.take()` => None).
         let mut buf = self.serialize_buffer.take().ok_or(FailedEntityWrite)?;
         buf.clear();
 
@@ -135,16 +145,28 @@ where
             Default::default(),
             Default::default(),
         );
-        let _ = serializer
-            .serialize_value(entity)
-            .map_err(|_| FailedEntityWrite)?;
+        if serializer.serialize_value(entity).is_err() {
+            let buf = serializer.into_serializer().into_inner();
+            self.serialize_buffer.replace(buf);
+            return Err(FailedEntityWrite);
+        }
         let data = serializer.into_serializer().into_inner();
 
         // ensure that serialized bytes can be deserialized back to `T` struct successfully
-        check_archived_root::<T>(&data).map_err(|_| FailedEntityRead)?;
+        // (write-path failure, hence `FailedEntityWrite`, not `...Read`)
+        if check_archived_root::<T>(&data).is_err() {
+            self.serialize_buffer.replace(data);
+            return Err(FailedEntityWrite);
+        }
 
         // fetch current state from mapped memory
-        let state = self.state_container.state::<true>(true)?;
+        let state = match self.state_container.state::<true>(true) {
+            Ok(state) => state,
+            Err(e) => {
+                self.serialize_buffer.replace(data);
+                return Err(e);
+            }
+        };
 
         // calculate data checksum
         let mut hasher = self.build_hasher.build_hasher();
@@ -153,9 +175,28 @@ where
 
         // acquire next available data file idx and write data to it
         let acquire_sleep_duration = Duration::from_nanos(SD);
-        let (new_idx, reset) = state.acquire_next_idx(grace_duration, acquire_sleep_duration);
-        let new_version = InstanceVersion::new(new_idx, data.len(), checksum)?;
-        let size = self.data_container.write(&data, new_version)?;
+        let (new_idx, reset) = match state.acquire_next_idx(grace_duration, acquire_sleep_duration)
+        {
+            Ok(v) => v,
+            Err(e) => {
+                self.serialize_buffer.replace(data);
+                return Err(e);
+            }
+        };
+        let new_version = match InstanceVersion::new(new_idx, data.len(), checksum) {
+            Ok(v) => v,
+            Err(e) => {
+                self.serialize_buffer.replace(data);
+                return Err(e);
+            }
+        };
+        let size = match self.data_container.write(&data, new_version) {
+            Ok(size) => size,
+            Err(e) => {
+                self.serialize_buffer.replace(data);
+                return Err(e);
+            }
+        };
 
         // switch readers to new version
         state.switch_version(new_version);
@@ -178,6 +219,11 @@ where
         T: Serialize<AllocSerializer<N>>,
         T::Archived: for<'b> CheckBytes<DefaultValidator<'b>>,
     {
+        // Validate before publishing: this is a safe `fn`, so arbitrary
+        // caller bytes must never reach readers (who may skip rkyv checks
+        // with `read(false)`) unchecked.
+        check_archived_root::<T>(data).map_err(|_| FailedEntityWrite)?;
+
         // fetch current state from mapped memory
         let state = self.state_container.state::<true>(true)?;
 
@@ -188,7 +234,7 @@ where
 
         // acquire next available data file idx and write data to it
         let acquire_sleep_duration = Duration::from_nanos(SD);
-        let (new_idx, reset) = state.acquire_next_idx(grace_duration, acquire_sleep_duration);
+        let (new_idx, reset) = state.acquire_next_idx(grace_duration, acquire_sleep_duration)?;
         let new_version = InstanceVersion::new(new_idx, data.len(), checksum)?;
         let size = self.data_container.write(data, new_version)?;
 
@@ -216,6 +262,12 @@ where
     /// `rkyv::archived_root` function, which has its own safety considerations. Particularly, it
     /// assumes the byte slice provided to it accurately represents an archived object, and that the
     /// root of the object is stored at the end of the slice.
+    ///
+    /// The stored (24-bit truncated) checksum is always verified against the
+    /// mapped bytes before deserialisation, so torn writes are rejected even
+    /// with `check_bytes: false`. That is not a substitute for trusting the
+    /// writers and files: content forged with a matching checksum is still
+    /// unchecked when `check_bytes` is `false`.
     pub unsafe fn read<T>(
         &'a mut self,
         check_bytes: bool,
@@ -227,14 +279,33 @@ where
         // fetch current state from mapped memory
         let state = self.state_container.state::<false>(false)?;
 
-        // fetch current version
-        let version = state.version()?;
-
-        // create and lock state guard for reading
-        let guard = ReadGuard::new(state, version);
+        // Register as a reader only if `version` is still current. The
+        // writer may switch versions (twice) and grace-reset the slot
+        // between loading the version and registering; without this
+        // revalidation we would read torn data from a recycled slot.
+        let (guard, version) = loop {
+            let version = state.version()?;
+            match ReadGuard::try_new(state, version) {
+                Some(guard) => break (guard, version),
+                None => continue,
+            }
+        };
 
         // fetch data for current version from mapped memory
         let (data, switched) = self.data_container.data(version)?;
+
+        // Verify the stored checksum over exactly the bytes about to be
+        // deserialised. Detects torn/partial writes and slot recycling
+        // even on the unchecked `archived_root` path below. (24-bit
+        // truncation bounds forgery resistance; see `InstanceVersion`.)
+        {
+            let mut hasher = self.build_hasher.build_hasher();
+            hasher.write(data);
+            let mask = (1u64 << DATA_CHECKSUM_BITS) - 1;
+            if hasher.finish() & mask != version.checksum() {
+                return Err(ChecksumMismatch);
+            }
+        }
 
         // fetch entity from data using zero-copy deserialization
         let entity = match check_bytes {
@@ -387,6 +458,49 @@ mod tests {
         );
 
         fetch_and_assert_entity(&mut reader, &entity, true);
+    }
+
+    #[test]
+    fn read_rejects_checksum_mismatch() {
+        let path = "/tmp/synchro_checksum_test";
+        for suffix in ["_state", "_data_0", "_data_1"] {
+            let _ = fs::remove_file(path.to_owned() + suffix);
+        }
+        let mut entity_generator = MockEntityGenerator::new(3);
+        let entity = entity_generator.gen(10);
+        let mut writer = Synchronizer::new(path.as_ref());
+        writer.write(&entity, Duration::from_secs(1)).unwrap();
+        let version = writer.version().unwrap();
+
+        // Corrupt one byte of the published data file (torn write).
+        let data_path = path.to_owned() + &format!("_data_{}", version.idx());
+        let mut bytes = fs::read(&data_path).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(&data_path, &bytes).unwrap();
+
+        let mut reader = Synchronizer::new(path.as_ref());
+        let res = unsafe { reader.read::<MockEntity>(false) };
+        assert!(matches!(res, Err(SynchronizerError::ChecksumMismatch)));
+    }
+
+    #[test]
+    fn invalid_grace_duration_does_not_brick_writer() {
+        let path = "/tmp/synchro_grace_test";
+        for suffix in ["_state", "_data_0", "_data_1"] {
+            let _ = fs::remove_file(path.to_owned() + suffix);
+        }
+        let mut entity_generator = MockEntityGenerator::new(3);
+        let entity = entity_generator.gen(10);
+        let mut writer = Synchronizer::new(path.as_ref());
+
+        // `Instant::add(Duration::MAX)` used to panic; must be an error...
+        let res = writer.write(&entity, Duration::MAX);
+        assert!(matches!(res, Err(SynchronizerError::InvalidGraceDuration)));
+
+        // ...and the taken serialize buffer must have been restored, so a
+        // later well-formed write succeeds instead of failing forever.
+        let (size, _) = writer.write(&entity, Duration::from_secs(1)).unwrap();
+        assert!(size > 0);
     }
 
     fn fetch_and_assert_entity(
